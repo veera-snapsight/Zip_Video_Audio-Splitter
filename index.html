@@ -1,0 +1,473 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Media Splitter</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #5d6677; --line: #dde1e8;
+    --accent: #2f6fde; --accent-text: #ffffff; --ok: #1f8a4c; --warn: #b26a00; --err: #c0392b;
+    --drop: #eef3fd;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --card: #1d2128; --text: #e7eaf0; --muted: #9aa3b2; --line: #2e3440;
+            --accent: #5b8ff0; --accent-text: #0d1117; --ok: #4cc38a; --warn: #f0b04a; --err: #ff7a6b; --drop: #1b2433; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 28px 16px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 34px 16px; text-align: center;
+          cursor: pointer; transition: background .15s, border-color .15s; }
+  #drop.over { background: var(--drop); border-color: var(--accent); }
+  #drop strong { font-size: 17px; }
+  #drop p { margin: 6px 0 0; color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 14px 22px; align-items: center; }
+  label { display: inline-flex; align-items: center; gap: 6px; }
+  input[type=number], input[type=text] { width: 110px; padding: 6px 8px; border: 1px solid var(--line);
+         border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+  button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
+           border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .hint { color: var(--muted); font-size: 13px; }
+  ul.files { list-style: none; padding: 0; margin: 0; }
+  ul.files > li { border-top: 1px solid var(--line); padding: 10px 0; }
+  ul.files > li:first-child { border-top: 0; }
+  .fname { font-weight: 600; word-break: break-all; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .status { font-size: 13px; margin-top: 2px; }
+  .status.ok { color: var(--ok); } .status.warn { color: var(--warn); } .status.err { color: var(--err); }
+  progress { width: 100%; height: 8px; margin-top: 6px; accent-color: var(--accent); }
+  .parts { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .parts a { font-size: 13px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px;
+             color: var(--accent); text-decoration: none; }
+  .parts span.saved { font-size: 13px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--ok); }
+  #global { margin-top: 10px; font-size: 14px; }
+  details { margin-top: 6px; } summary { cursor: pointer; color: var(--muted); }
+  code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Media Splitter</h1>
+  <p class="sub">Split large video and audio files, or zips of them, into upload-sized parts. Everything runs in your
+    browser: nothing is uploaded and nothing is re-encoded, so quality stays identical.</p>
+
+  <div class="card">
+    <div id="drop" tabindex="0">
+      <strong>Drop video, audio or .zip files here</strong>
+      <p>or click to choose. MP4, MKV, WebM, MOV, MP3, M4A, WAV, AAC, FLAC, OGG and more.</p>
+    </div>
+    <input id="picker" type="file" multiple hidden
+           accept="video/*,audio/*,.zip,.mkv,.webm,.mka,.m4a,.opus,.flac,.ts,.mts,.m2ts">
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <label><input type="radio" name="mode" value="size" checked> Split by size, max</label>
+      <label><input id="size" type="number" min="1" step="1" value="200"> MB per part</label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label><input type="radio" name="mode" value="duration"> Split by length, every</label>
+      <label><input id="duration" type="text" value="2h"> <span class="hint">e.g. 2h, 45m, 1h30m, 01:30:00</span></label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label id="folderOpt"><input id="toFolder" type="checkbox"> Save parts straight into a folder on my computer
+        <span class="hint">(Chrome / Edge, best for big files)</span></label>
+    </div>
+    <div class="row" style="margin-top:16px">
+      <button id="start" class="primary" disabled>Split files</button>
+      <button id="zipAll" disabled>Download all parts as .zip</button>
+      <button id="clear">Clear list</button>
+    </div>
+    <div id="global" class="hint">Add some files to begin.</div>
+  </div>
+
+  <div class="card" id="listCard" hidden>
+    <ul class="files" id="list"></ul>
+  </div>
+
+  <details class="card">
+    <summary>How it works and limits</summary>
+    <p>The page reads each file's duration and size and works out how long each part should be
+      (<code>length = duration x max size / file size</code>), aiming at about 93% of the limit. It cuts with
+      ffmpeg (running locally as WebAssembly) using stream copy. After each part is cut its size is checked, and if
+      it came out over the limit it is cut again shorter, so no part goes over.</p>
+    <p>Files are read from disk in slices, not loaded whole. Each finished part is held in memory until you download
+      it, unless you tick <em>Save parts straight into a folder</em>, which writes each part to disk as soon as it is
+      ready and is the most reliable option for files of 500 MB and up.</p>
+    <p>Video is cut on keyframes, so consecutive parts may overlap by a second or two. Browser-recorded WebM files with
+      no stored duration need one extra read-through first, which takes a little longer.</p>
+    <p>If your browser runs out of memory on a very large file, use the Python version of this tool
+      (<code>media_splitter.py</code>), which has no such limit.</p>
+  </details>
+</main>
+
+<!-- ffmpeg runs in this worker so the page stays responsive -->
+<script id="worker-src" type="text/plain">
+let core = null, logs = [];
+self.onmessage = async (e) => {
+  const { id, cmd, args } = e.data;
+  try {
+    let result = null;
+    if (cmd === 'load') {
+      importScripts(args.coreURL);
+      core = await self.createFFmpegCore({
+        mainScriptUrlOrBlob: args.coreURL + '#' + btoa(JSON.stringify({ wasmURL: args.wasmURL, workerURL: '' })),
+      });
+      core.setLogger(({ message }) => {
+        logs.push(message);
+        if (message.includes('time=')) self.postMessage({ progress: message });
+      });
+    } else if (cmd === 'mount') {
+      try { core.FS.mkdir('/in'); } catch (_) {}
+      core.FS.mount(core.FS.filesystems.WORKERFS, { blobs: [{ name: args.name, data: args.blob }] }, '/in');
+    } else if (cmd === 'unmount') {
+      try { core.FS.unmount('/in'); } catch (_) {}
+    } else if (cmd === 'exec') {
+      logs = [];
+      core.exec(...args.argv);
+      result = { ret: core.ret, logs };
+      core.reset();
+    } else if (cmd === 'size') {
+      result = core.FS.stat(args.path).size;
+    } else if (cmd === 'read') {
+      const data = core.FS.readFile(args.path);
+      core.FS.unlink(args.path);
+      self.postMessage({ id, result: data }, [data.buffer]);
+      return;
+    } else if (cmd === 'unlink') {
+      try { core.FS.unlink(args.path); } catch (_) {}
+    }
+    self.postMessage({ id, result });
+  } catch (err) {
+    self.postMessage({ id, error: String((err && err.message) || err) });
+  }
+};
+</script>
+
+<script>
+// Library versions are pinned. Two CDNs are tried in order.
+const CDNS = ['https://cdn.jsdelivr.net/npm/', 'https://unpkg.com/'];
+const CORE = '@ffmpeg/core@0.12.10/dist/umd/ffmpeg-core';
+const ZIPJS = '@zip.js/zip.js@2.7.57/dist/zip-full.min.js';
+
+const MB = 1000000;               // decimal MB, like upload sites
+const SAFETY = 0.93;
+const VIDEO_EXTS = ['mp4','mkv','webm','mov','avi','m4v','flv','wmv','ts','mts','m2ts','3gp','mpg','mpeg'];
+const AUDIO_EXTS = ['mp3','m4a','wav','aac','flac','ogg','opus','wma','aiff','aif','mka'];
+const MEDIA_EXTS = new Set([...VIDEO_EXTS, ...AUDIO_EXTS]);
+
+const $ = (id) => document.getElementById(id);
+const jobs = [];          // {name, group, size, getBlob, li, parts: []}
+let running = false, ffmpegReady = null, worker = null, folderHandle = null;
+
+// ------------------------------------------------------------------ small helpers
+const ext = (n) => (n.split('.').pop() || '').toLowerCase();
+const stem = (n) => { const b = n.split('/').pop(); const i = b.lastIndexOf('.'); return i > 0 ? b.slice(0, i) : b; };
+const fmtMB = (b) => (b / MB).toLocaleString(undefined, { maximumFractionDigits: 1, minimumFractionDigits: 1 }) + ' MB';
+function fmtTime(s) { s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}`; }
+function parseDuration(t) {
+  t = t.trim().toLowerCase();
+  if (t.includes(':')) { const p = t.split(':').map(Number); while (p.length < 3) p.unshift(0); return p[0] * 3600 + p[1] * 60 + p[2]; }
+  if (/^[\d.]+$/.test(t)) return Number(t);
+  const m = t.match(/^(?:([\d.]+)h)?\s*(?:([\d.]+)m)?\s*(?:([\d.]+)s)?$/);
+  if (!m || !(m[1] || m[2] || m[3])) return NaN;
+  return (Number(m[1] || 0) * 3600) + (Number(m[2] || 0) * 60) + Number(m[3] || 0);
+}
+function parseClock(h, m, s) { return Number(h) * 3600 + Number(m) * 60 + Number(s); }
+function setGlobal(msg, cls = 'hint') { const g = $('global'); g.textContent = msg; g.className = cls; }
+
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src;
+    s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(s); });
+}
+async function ensureZip() {
+  if (window.zip) return;
+  for (const c of CDNS) { try { await loadScript(c + ZIPJS); break; } catch (_) {} }
+  if (!window.zip) throw new Error('Could not load the zip library. Check your internet connection.');
+  zip.configure({ useWebWorkers: false });
+}
+
+// ------------------------------------------------------------------ ffmpeg worker RPC
+let rpcId = 0; const pending = new Map(); let onProgress = null;
+function call(cmd, args = {}, transfer = []) {
+  return new Promise((resolve, reject) => {
+    const id = ++rpcId; pending.set(id, { resolve, reject });
+    worker.postMessage({ id, cmd, args }, transfer);
+  });
+}
+function startWorker() {
+  const src = $('worker-src').textContent;
+  worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+  worker.onmessage = (e) => {
+    const d = e.data;
+    if (d.progress) { if (onProgress) onProgress(d.progress); return; }
+    const p = pending.get(d.id); if (!p) return; pending.delete(d.id);
+    d.error ? p.reject(new Error(d.error)) : p.resolve(d.result);
+  };
+  worker.onerror = (e) => { for (const p of pending.values()) p.reject(new Error(e.message || 'Worker crashed')); pending.clear(); };
+}
+async function loadFFmpeg() {
+  if (ffmpegReady) return ffmpegReady;
+  ffmpegReady = (async () => {
+    let lastErr;
+    for (const c of CDNS) {
+      try {
+        startWorker();
+        setGlobal('Loading ffmpeg (about 30 MB, only the first time)...');
+        await call('load', { coreURL: c + CORE + '.js', wasmURL: c + CORE + '.wasm' });
+        return;
+      } catch (e) { lastErr = e; worker.terminate(); }
+    }
+    ffmpegReady = null;
+    throw new Error('Could not load ffmpeg: ' + (lastErr && lastErr.message));
+  })();
+  return ffmpegReady;
+}
+// After a crash (usually out of memory) the worker must be rebuilt.
+async function resetFFmpeg() { try { worker.terminate(); } catch (_) {} ffmpegReady = null; await loadFFmpeg(); }
+
+// ------------------------------------------------------------------ adding files
+$('drop').onclick = () => $('picker').click();
+$('drop').onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') $('picker').click(); };
+$('picker').onchange = (e) => { addFiles([...e.target.files]); e.target.value = ''; };
+['dragenter', 'dragover'].forEach(t => $('drop').addEventListener(t, (e) => { e.preventDefault(); $('drop').classList.add('over'); }));
+['dragleave', 'drop'].forEach(t => $('drop').addEventListener(t, (e) => { e.preventDefault(); $('drop').classList.remove('over'); }));
+$('drop').addEventListener('drop', (e) => addFiles([...e.dataTransfer.files]));
+document.addEventListener('dragover', (e) => e.preventDefault());
+document.addEventListener('drop', (e) => e.preventDefault());
+
+async function addFiles(files) {
+  for (const f of files) {
+    const x = ext(f.name);
+    if (x === 'zip') {
+      try {
+        setGlobal(`Reading ${f.name}...`);
+        await ensureZip();
+        const reader = new zip.ZipReader(new zip.BlobReader(f));
+        const entries = (await reader.getEntries()).filter(en => !en.directory
+          && MEDIA_EXTS.has(ext(en.filename)) && !en.filename.includes('__MACOSX') && !en.filename.split('/').pop().startsWith('._'));
+        if (!entries.length) setGlobal(`No media files found inside ${f.name}.`, 'status warn');
+        for (const en of entries) addJob({
+          name: en.filename.split('/').pop(), group: stem(f.name) + '/' + en.filename.split('/').slice(0, -1).join('/'),
+          size: en.uncompressedSize, from: f.name,
+          getBlob: () => en.getData(new zip.BlobWriter()),
+        });
+      } catch (e) { setGlobal(`Could not read ${f.name}: ${e.message}`, 'status err'); }
+    } else if (MEDIA_EXTS.has(x)) {
+      addJob({ name: f.name, group: '', size: f.size, getBlob: async () => f });
+    } else {
+      setGlobal(`Skipped ${f.name}: not a supported media or zip file.`, 'status warn');
+    }
+  }
+  refreshButtons();
+  if (jobs.length && !running) setGlobal(`${jobs.length} file(s) ready. Press "Split files".`);
+}
+
+function addJob(j) {
+  j.parts = []; j.done = false;
+  const li = document.createElement('li');
+  li.innerHTML = `<div class="fname"></div><div class="meta"></div><div class="status">Waiting</div>
+    <progress value="0" max="1" hidden></progress><div class="parts"></div>`;
+  li.querySelector('.fname').textContent = j.name;
+  li.querySelector('.meta').textContent = fmtMB(j.size) + (j.from ? ` (from ${j.from})` : '');
+  j.li = li; jobs.push(j);
+  $('list').appendChild(li); $('listCard').hidden = false;
+}
+function jobStatus(j, text, cls = '') { const s = j.li.querySelector('.status'); s.textContent = text; s.className = 'status ' + cls; }
+function jobProgress(j, frac) { const p = j.li.querySelector('progress'); p.hidden = frac == null; if (frac != null) p.value = Math.min(1, frac); }
+
+$('clear').onclick = () => {
+  if (running) return;
+  for (const j of jobs) for (const p of j.parts) if (p.url) URL.revokeObjectURL(p.url);
+  jobs.length = 0; $('list').innerHTML = ''; $('listCard').hidden = true; refreshButtons(); setGlobal('Add some files to begin.');
+};
+function refreshButtons() {
+  $('start').disabled = running || !jobs.some(j => !j.done);
+  $('zipAll').disabled = running || !jobs.some(j => j.parts.some(p => p.blob));
+  $('clear').disabled = running;
+}
+if (!window.showDirectoryPicker) {
+  $('toFolder').disabled = true;
+  $('folderOpt').querySelector('.hint').textContent = '(not supported in this browser, use Chrome or Edge for this)';
+}
+
+// ------------------------------------------------------------------ probing
+function readInfo(logs) {
+  const text = logs.join('\n');
+  let duration = null;
+  const m = text.match(/Duration:\s*(\d+):(\d+):([\d.]+)/);
+  if (m) duration = parseClock(m[1], m[2], m[3]);
+  const hasVideo = logs.some(l => /Stream #\d+:\d+.*Video:/.test(l) && !/attached pic/.test(l));
+  return { duration, hasVideo };
+}
+function lastTime(logs) {
+  let t = null;
+  for (const l of logs) { const all = [...l.matchAll(/time=(\d+):(\d+):([\d.]+)/g)]; if (all.length) { const a = all[all.length - 1]; t = parseClock(a[1], a[2], a[3]); } }
+  return t;
+}
+
+// ------------------------------------------------------------------ output
+async function getSubfolder(group) {
+  let dir = folderHandle;
+  for (const part of group.split('/').filter(Boolean)) dir = await dir.getDirectoryHandle(part, { create: true });
+  return dir;
+}
+async function emitPart(j, name, data) {
+  const blob = new Blob([data], { type: 'application/octet-stream' });
+  const wrap = j.li.querySelector('.parts');
+  if (folderHandle) {
+    const dir = await getSubfolder(j.group);
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable(); await w.write(blob); await w.close();
+    j.parts.push({ name, size: blob.size });
+    const s = document.createElement('span'); s.className = 'saved'; s.textContent = `${name} (${fmtMB(blob.size)}) saved`; wrap.appendChild(s);
+  } else {
+    const url = URL.createObjectURL(blob);
+    j.parts.push({ name, size: blob.size, blob, url });
+    const a = document.createElement('a'); a.href = url; a.download = name; a.textContent = `${name} (${fmtMB(blob.size)})`; wrap.appendChild(a);
+  }
+}
+
+// ------------------------------------------------------------------ splitting one file
+async function processJob(j, opts) {
+  jobStatus(j, j.from ? 'Extracting from zip...' : 'Reading...');
+  const blob = await j.getBlob();
+  const size = blob.size, x = ext(j.name);
+  const outExt = x;
+
+  if (opts.mode === 'size' && size <= opts.maxBytes) {
+    await emitPart(j, j.name, blob);
+    jobStatus(j, `Already under ${fmtMB(opts.maxBytes)}, kept as is.`, 'ok');
+    return;
+  }
+
+  const inName = 'input.' + x;
+  await call('mount', { name: inName, blob });
+  const IN = '/in/' + inName;
+  try {
+    // 1. duration
+    jobStatus(j, 'Reading duration...');
+    let info = readInfo((await call('exec', { argv: ['-hide_banner', '-i', IN] })).logs);
+    let duration = info.duration;
+    if (!duration) {
+      jobStatus(j, 'No duration stored in this file, measuring it (one read-through)...');
+      jobProgress(j, 0);
+      onProgress = (line) => { const t = lastTime([line]); if (t && j._guess) jobProgress(j, t / j._guess); };
+      j._guess = size / (16000);   // rough guess only for the progress bar
+      const r = await call('exec', { argv: ['-hide_banner', '-i', IN, '-map', '0', '-c', 'copy', '-f', 'null', '-'] });
+      duration = lastTime(r.logs);
+      if (!duration) throw new Error('Could not read the duration. Is this a valid media file?');
+    }
+
+    const audioOnly = AUDIO_EXTS.includes(x) || !info.hasVideo;
+    const maps = audioOnly ? ['-map', '0:a'] : ['-map', '0:v:0', '-map', '0:a?', ...(['mkv', 'webm'].includes(x) ? ['-map', '0:s?'] : [])];
+    const target = opts.maxBytes * SAFETY;
+    let seg = opts.mode === 'size' ? duration * target / size : opts.duration;
+    const estParts = Math.max(1, Math.ceil(duration / seg));
+    const width = Math.max(2, String(estParts + 2).length);
+    jobStatus(j, `Duration ${fmtTime(duration)}. Cutting about ${estParts} part(s) of ${fmtTime(Math.min(seg, duration))}...`);
+
+    // 2. cut part after part
+    let t = 0, n = 0, tries = 0;
+    while (t < duration - 0.5) {
+      const isLast = t + seg >= duration - 1;
+      const outName = `/part.${outExt}`;
+      const argv = ['-hide_banner', '-ss', t.toFixed(3), '-i', IN];
+      if (!isLast) argv.push('-t', seg.toFixed(3));
+      argv.push(...maps, '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-y', outName);
+      onProgress = (line) => { const tt = lastTime([line]); if (tt != null) jobProgress(j, (t + tt) / duration); };
+      jobProgress(j, t / duration);
+      const r = await call('exec', { argv });
+      let partSize = 0;
+      try { partSize = await call('size', { path: outName }); } catch (_) {}
+      if (!partSize) throw new Error('ffmpeg could not write a part. ' + r.logs.slice(-3).join(' '));
+
+      if (opts.mode === 'size' && partSize > opts.maxBytes && seg > 5 && tries < 6) {
+        // over the limit: cut this stretch again, shorter
+        await call('unlink', { path: outName });
+        seg = seg * target / partSize; tries++;
+        jobStatus(j, `A part came out at ${fmtMB(partSize)}, cutting it shorter...`, 'warn');
+        continue;
+      }
+      tries = 0; n++;
+      const data = await call('read', { path: outName });
+      await emitPart(j, `${stem(j.name)}_part${String(n).padStart(width, '0')}.${outExt}`, data);
+      t = isLast ? duration : t + seg;
+      if (opts.mode === 'size' && partSize < target * 0.8 && !isLast) seg = Math.min(seg * target / partSize, seg * 1.5);
+      jobStatus(j, `Cut ${n} part(s), ${fmtTime(t)} of ${fmtTime(duration)}...`);
+    }
+    jobProgress(j, null);
+    const over = j.parts.filter(p => opts.mode === 'size' && p.size > opts.maxBytes).length;
+    jobStatus(j, `Done: ${n} part(s).` + (over ? ` ${over} part(s) could not be cut below the limit (too few keyframes).` : ''), over ? 'warn' : 'ok');
+  } finally {
+    onProgress = null;
+    try { await call('unmount'); } catch (_) {}
+  }
+}
+
+// ------------------------------------------------------------------ main buttons
+$('start').onclick = async () => {
+  const mode = document.querySelector('input[name=mode]:checked').value;
+  const opts = { mode, maxBytes: Math.round(Number($('size').value) * MB), duration: parseDuration($('duration').value) };
+  if (mode === 'size' && !(opts.maxBytes > 0)) return setGlobal('Enter a size in MB.', 'status err');
+  if (mode === 'duration' && !(opts.duration > 0)) return setGlobal('Enter a length like 2h, 45m or 01:30:00.', 'status err');
+  folderHandle = null;
+  if ($('toFolder').checked) {
+    try { folderHandle = await window.showDirectoryPicker({ mode: 'readwrite' }); }
+    catch (_) { return setGlobal('No folder chosen.', 'status warn'); }
+  }
+  running = true; refreshButtons();
+  try { await loadFFmpeg(); }
+  catch (e) { running = false; refreshButtons(); return setGlobal(e.message, 'status err'); }
+
+  let ok = 0, failed = 0;
+  for (const j of jobs.filter(j => !j.done)) {
+    setGlobal(`Working on ${j.name}... keep this tab open.`);
+    j.li.querySelector('.parts').innerHTML = ''; j.parts = [];
+    try { await processJob(j, opts); j.done = true; ok++; }
+    catch (e) {
+      failed++; jobProgress(j, null);
+      const mem = /memory|out of bounds|enlarge|allocation|Worker crashed|RangeError/i.test(e.message);
+      jobStatus(j, mem ? 'The browser ran out of memory on this file. Tick "Save parts straight into a folder" (Chrome/Edge), '
+        + 'use a smaller part size, or use the Python version (media_splitter.py) for this file.'
+        : 'Error: ' + e.message, 'err');
+      try { await resetFFmpeg(); } catch (_) {}
+    }
+  }
+  running = false; refreshButtons();
+  setGlobal(`Finished: ${ok} file(s) done${failed ? `, ${failed} failed` : ''}.` +
+    (folderHandle ? ' Parts are saved in the folder you chose.' : ' Click a part to download it, or download all as .zip.'),
+    failed ? 'status warn' : 'status ok');
+};
+
+$('zipAll').onclick = async () => {
+  const all = jobs.flatMap(j => j.parts.filter(p => p.blob).map(p => ({ ...p, group: j.group })));
+  if (!all.length) return;
+  $('zipAll').disabled = true;
+  try {
+    await ensureZip();
+    const writer = new zip.ZipWriter(new zip.BlobWriter('application/zip'), { level: 0, zip64: true });
+    let i = 0;
+    for (const p of all) {
+      setGlobal(`Building zip... ${++i} of ${all.length}`);
+      const path = (p.group ? p.group.replace(/\/+$/, '') + '/' : '') + p.name;
+      await writer.add(path.replace(/^\/+/, ''), new zip.BlobReader(p.blob));
+    }
+    const out = await writer.close();
+    const a = document.createElement('a'); a.href = URL.createObjectURL(out); a.download = 'split_parts.zip';
+    document.body.appendChild(a); a.click(); a.remove();
+    setGlobal(`Zip ready (${fmtMB(out.size)}).`, 'status ok');
+  } catch (e) { setGlobal('Could not build the zip: ' + e.message + ' Download the parts one by one instead.', 'status err'); }
+  refreshButtons();
+};
+</script>
+</body>
+</html>
