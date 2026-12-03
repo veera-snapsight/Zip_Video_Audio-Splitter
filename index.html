@@ -55,7 +55,7 @@
 <body>
 <main>
   <h1>Media Splitter</h1>
-  <p class="sub">Split large video and audio files, or zips of them, into upload-sized parts. Everything runs in your
+  <p class="sub">Split large video and audio files, or zips of them, into upload-sized parts, or combine many small clips into bigger files. Everything runs in your
     browser: nothing is uploaded and nothing is re-encoded, so quality stays identical.</p>
 
   <div class="card">
@@ -76,12 +76,24 @@
       <label><input type="radio" name="mode" value="duration"> Split by length, every</label>
       <label><input id="duration" type="text" value="2h"> <span class="hint">e.g. 2h, 45m, 1h30m, 01:30:00</span></label>
     </div>
+    <div class="row" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--line)">
+      <label><input type="radio" name="mode" value="merge-time"> Combine small clips into files of at least</label>
+      <label><input id="mergeTime" type="text" value="6h"> <span class="hint">length, e.g. 6h, 90m</span></label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label><input type="radio" name="mode" value="merge-size"> Combine small clips into files of at least</label>
+      <label><input id="mergeSize" type="number" min="1" step="1" value="800"> MB</label>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label><input id="noExceed" type="checkbox"> When combining, never go over the target
+        <span class="hint">(start a new file before the clip that would cross it)</span></label>
+    </div>
     <div class="row" style="margin-top:10px">
       <label id="folderOpt"><input id="toFolder" type="checkbox"> Save parts straight into a folder on my computer
         <span class="hint">(Chrome / Edge, best for big files)</span></label>
     </div>
     <div class="row" style="margin-top:16px">
-      <button id="start" class="primary" disabled>Split files</button>
+      <button id="start" class="primary" disabled>Start</button>
       <button id="zipAll" disabled>Download all parts as .zip</button>
       <button id="clear">Clear list</button>
     </div>
@@ -103,7 +115,15 @@
       ready and is the most reliable option for files of 500 MB and up.</p>
     <p>Video is cut on keyframes, so consecutive parts may overlap by a second or two. Browser-recorded WebM files with
       no stored duration need one extra read-through first, which takes a little longer.</p>
-
+    <p><strong>Combine mode</strong> joins clips in natural name order (clip 2 before clip 10). Clips from each zip
+      are combined separately; loose files are combined together. A file is closed once it reaches the target, so
+      clips are never cut. Clips with the same format are joined without re-encoding. A clip whose format differs
+      from the rest (another resolution or codec, or no sound) is re-encoded to match, which is slow in the browser,
+      and the page marks which clips were re-encoded. Because the browser builds each combined file in memory, a
+      combined file is capped at about 1 GB here; for 6-hour video files, which are usually several GB, use the
+      Python version (<code>--merge 6h</code>).</p>
+    <p>If your browser runs out of memory on a very large file, use the Python version of this tool
+      (<code>media_splitter.py</code>), which has no such limit.</p>
   </details>
 </main>
 
@@ -125,7 +145,8 @@ self.onmessage = async (e) => {
       });
     } else if (cmd === 'mount') {
       try { core.FS.mkdir('/in'); } catch (_) {}
-      core.FS.mount(core.FS.filesystems.WORKERFS, { blobs: [{ name: args.name, data: args.blob }] }, '/in');
+      const blobs = args.blobs || [{ name: args.name, data: args.blob }];
+      core.FS.mount(core.FS.filesystems.WORKERFS, { blobs }, '/in');
     } else if (cmd === 'unmount') {
       try { core.FS.unmount('/in'); } catch (_) {}
     } else if (cmd === 'exec') {
@@ -133,6 +154,8 @@ self.onmessage = async (e) => {
       core.exec(...args.argv);
       result = { ret: core.ret, logs };
       core.reset();
+    } else if (cmd === 'write') {
+      core.FS.writeFile(args.path, args.text);
     } else if (cmd === 'size') {
       result = core.FS.stat(args.path).size;
     } else if (cmd === 'read') {
@@ -267,7 +290,7 @@ async function addFiles(files) {
     }
   }
   refreshButtons();
-  if (jobs.length && !running) setGlobal(`${jobs.length} file(s) ready. Press "Split files".`);
+  if (jobs.length && !running) setGlobal(`${jobs.length} file(s) ready. Choose split or combine, then press Start.`);
 }
 
 function addJob(j) {
@@ -289,7 +312,7 @@ $('clear').onclick = () => {
   jobs.length = 0; $('list').innerHTML = ''; $('listCard').hidden = true; refreshButtons(); setGlobal('Add some files to begin.');
 };
 function refreshButtons() {
-  $('start').disabled = running || !jobs.some(j => !j.done);
+  $('start').disabled = running || !jobs.some(j => !j.done && !j.isOutput);
   $('zipAll').disabled = running || !jobs.some(j => j.parts.some(p => p.blob));
   $('clear').disabled = running;
 }
@@ -412,10 +435,172 @@ async function processJob(j, opts) {
   }
 }
 
+// ------------------------------------------------------------------ combining
+const WEB_MAX_COMBINED = 1000 * MB;   // browser memory cap for one combined file
+const V_ENC = { h264: ['libx264', '-preset', 'veryfast', '-crf', '20'], hevc: ['libx265', '-preset', 'veryfast', '-crf', '23'],
+  vp9: ['libvpx-vp9', '-b:v', '0', '-crf', '32', '-deadline', 'realtime', '-cpu-used', '8'],
+  vp8: ['libvpx', '-b:v', '2M', '-deadline', 'realtime', '-cpu-used', '8'], mpeg4: ['mpeg4', '-q:v', '3'] };
+const A_ENC = { aac: ['aac', '-b:a', '160k'], mp3: ['libmp3lame', '-b:a', '192k'], opus: ['libopus', '-b:a', '128k'],
+  vorbis: ['libvorbis', '-q:a', '5'], flac: ['flac'], pcm_s16le: ['pcm_s16le'] };
+const naturalKey = (n) => n.toLowerCase().split(/(\d+)/).map(t => /^\d+$/.test(t) ? t.padStart(12, '0') : t).join('');
+
+function readSignature(logs) {
+  let v = null, a = null, fps = null;
+  for (const l of logs) {
+    if (!v && /Stream #\d+:\d+.*Video:/.test(l) && !/attached pic/.test(l)) {
+      const m = l.match(/Video: (\w+)[^,]*, (\w+)(?:\([^)]*\))?, (\d+)x(\d+)/);
+      if (m) v = [m[1], m[3], m[4], m[2]];
+      const f = l.match(/([\d.]+) fps/); fps = f ? f[1] : '30';
+    }
+    if (!a && /Stream #\d+:\d+.*Audio:/.test(l)) {
+      const m = l.match(/Audio: (\w+)[^,]*, (\d+) Hz, ([^,]+)/);
+      if (m) a = [m[1], m[2], m[3].trim()];
+    }
+  }
+  return { v, a, fps, key: JSON.stringify([v, a]) };
+}
+
+async function probeClip(j) {
+  jobStatus(j, j.from ? 'Extracting from zip...' : 'Reading...');
+  const blob = await j.getBlob();
+  const inName = 'clip.' + ext(j.name);
+  await call('mount', { name: inName, blob });
+  try {
+    const logs = (await call('exec', { argv: ['-hide_banner', '-i', '/in/' + inName] })).logs;
+    let duration = readInfo(logs).duration;
+    if (!duration) {
+      jobStatus(j, 'No duration stored, measuring it...');
+      duration = lastTime((await call('exec', { argv: ['-hide_banner', '-i', '/in/' + inName, '-map', '0', '-c', 'copy', '-f', 'null', '-'] })).logs);
+    }
+    if (!duration) throw new Error('Could not read the duration. Is this a valid media file?');
+    const sig = readSignature(logs);
+    jobStatus(j, `${fmtTime(duration)}, ${sig.v ? sig.v[0] + ' ' + sig.v[1] + 'x' + sig.v[2] : 'audio'}${sig.a ? ' + ' + sig.a[0] : ''}`);
+    return { job: j, blob, duration, size: blob.size, sig };
+  } finally { await call('unmount'); }
+}
+
+function makeBatches(clips, target, bySize, noExceed) {
+  const batches = []; let cur = [], total = 0, bytes = 0;
+  for (const c of clips) {
+    const val = bySize ? c.size : c.duration;
+    if (cur.length && ((noExceed && total + val > target) || bytes + c.size > WEB_MAX_COMBINED)) {
+      batches.push(cur); cur = []; total = 0; bytes = 0;
+    }
+    cur.push(c); total += val; bytes += c.size;
+    if (!noExceed && total >= target) { batches.push(cur); cur = []; total = 0; bytes = 0; }
+  }
+  if (cur.length) batches.push(cur);
+  return batches;
+}
+
+async function mergeBatch(batch, outPath, outExt, statusJob) {
+  const weight = {};
+  for (const c of batch) weight[c.sig.key] = (weight[c.sig.key] || 0) + c.duration;
+  const refKey = Object.keys(weight).sort((x, y) => weight[y] - weight[x])[0];
+  const ref = batch.find(c => c.sig.key === refKey).sig;
+  const blobs = batch.map((c, i) => ({ name: `c${i}.${ext(c.job.name)}`, data: c.blob }));
+  await call('mount', { blobs });
+  const listFiles = [], reencoded = [];
+  try {
+    for (let i = 0; i < batch.length; i++) {
+      const c = batch[i];
+      if (c.sig.key === refKey) { listFiles.push('/in/' + blobs[i].name); continue; }
+      if ((ref.v && !V_ENC[ref.v[0]]) || (ref.a && !A_ENC[ref.a[0]]))
+        throw new Error(`${c.job.name} has a different format from the other clips. Use the Python version for this zip.`);
+      jobStatus(statusJob, `Re-encoding ${c.job.name} to match the other clips (different format, this is slow)...`, 'warn');
+      jobStatus(c.job, 'Different format: re-encoding to match the other clips...', 'warn');
+      const argv = ['-hide_banner', '-i', '/in/' + blobs[i].name];
+      const maps = []; let n = 1; const codec = [];
+      if (ref.v) {
+        const [vc, w, h, pix] = ref.v;
+        if (c.sig.v) maps.push('-map', '0:v:0');
+        else { argv.push('-f', 'lavfi', '-i', `color=c=black:s=${w}x${h}:r=${ref.fps}`); maps.push('-map', `${n++}:v:0`); }
+        codec.push('-vf', `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${ref.fps}`,
+          '-pix_fmt', pix, '-c:v', ...V_ENC[vc]);
+      }
+      if (ref.a) {
+        const [ac, sr, layout] = ref.a;
+        if (c.sig.a) maps.push('-map', '0:a:0');
+        else { argv.push('-f', 'lavfi', '-i', `anullsrc=r=${sr}:cl=${layout === 'mono' ? 'mono' : 'stereo'}`); maps.push('-map', `${n++}:a:0`); }
+        codec.push('-ar', sr, '-ac', layout === 'mono' ? '1' : '2', '-c:a', ...A_ENC[ac]);
+      }
+      const conv = `/conv${i}.${outExt}`;
+      onProgress = (line) => { const t = lastTime([line]); if (t != null) jobProgress(statusJob, t / c.duration); };
+      await call('exec', { argv: [...argv, ...maps, ...codec, '-t', c.duration.toFixed(3), '-y', conv] });
+      let ok = 0; try { ok = await call('size', { path: conv }); } catch (_) {}
+      if (!ok) throw new Error('Could not re-encode ' + c.job.name);
+      listFiles.push(conv); reencoded.push(c.job.name);
+      jobStatus(c.job, 'Re-encoded to match the other clips (different format).', 'warn');
+    }
+    await call('write', { path: '/list.txt', text: 'ffconcat version 1.0\n' + listFiles.map(f => `file '${f}'\n`).join('') });
+    const total = batch.reduce((s, c) => s + c.duration, 0);
+    onProgress = (line) => { const t = lastTime([line]); if (t != null) jobProgress(statusJob, t / total); };
+    const maps = [...(ref.v ? ['-map', '0:v:0'] : []), ...(ref.a ? ['-map', '0:a:0'] : [])];
+    const r = await call('exec', { argv: ['-hide_banner', '-f', 'concat', '-safe', '0', '-i', '/list.txt', ...maps,
+      '-c', 'copy', '-avoid_negative_ts', 'make_zero', '-y', outPath] });
+    let size = 0; try { size = await call('size', { path: outPath }); } catch (_) {}
+    if (!size) throw new Error('ffmpeg could not join the clips. ' + r.logs.slice(-3).join(' '));
+    return reencoded;
+  } finally {
+    onProgress = null;
+    for (let i = 0; i < batch.length; i++) await call('unlink', { path: `/conv${i}.${outExt}` });
+    await call('unlink', { path: '/list.txt' });
+    await call('unmount');
+  }
+}
+
+async function combineGroup(groupName, folder, groupJobs, opts) {
+  const out = { name: `Combined files: ${groupName}`, group: folder, size: 0, isOutput: true };
+  addJob(out); out.li.querySelector('.meta').textContent = `${groupJobs.length} clip(s)`; out.done = true;
+  const clips = [];
+  const sorted = [...groupJobs].sort((x, y) => naturalKey(x.name) < naturalKey(y.name) ? -1 : 1);
+  for (const j of sorted) {
+    try { clips.push(await probeClip(j)); }
+    catch (e) { jobStatus(j, 'Skipped: ' + e.message, 'err'); }
+  }
+  if (!clips.length) { jobStatus(out, 'No usable clips.', 'err'); return 0; }
+  const batches = makeBatches(clips, opts.target, opts.bySize, opts.noExceed);
+  const width = Math.max(2, String(batches.length).length);
+  const report = [`Combined from: ${groupName}`, ''];
+  let n = 0, capped = false;
+  for (let bi = 0; bi < batches.length; bi++) {
+    const batch = batches[bi];
+    const exts = {}; for (const c of batch) exts[ext(c.job.name)] = (exts[ext(c.job.name)] || 0) + 1;
+    const outExt = Object.keys(exts).sort((a, b) => exts[b] - exts[a])[0];
+    const name = `${groupName}_combined_${String(bi + 1).padStart(width, '0')}.${outExt}`;
+    const total = batch.reduce((s, c) => s + c.duration, 0);
+    const val = opts.bySize ? batch.reduce((s, c) => s + c.size, 0) : total;
+    if (bi < batches.length - 1 && val < opts.target && !opts.noExceed) capped = true;
+    jobStatus(out, `Building ${name} from ${batch.length} clip(s), ${fmtTime(total)}...`);
+    jobProgress(out, 0);
+    try {
+      const reenc = await mergeBatch(batch, '/out.' + outExt, outExt, out);
+      const data = await call('read', { path: '/out.' + outExt });
+      await emitPart(out, name, data);
+      n++;
+      report.push(`${name}  (${fmtTime(total)}, ${fmtMB(data.byteLength)})`);
+      for (const c of batch) report.push(`    ${fmtTime(c.duration)}  ${c.job.name}${reenc.includes(c.job.name) ? '   [re-encoded: different format]' : ''}`);
+      report.push('');
+      for (const c of batch) { if (!reenc.includes(c.job.name)) jobStatus(c.job, `Added to ${name}`, 'ok'); else jobStatus(c.job, `Added to ${name} (re-encoded: different format)`, 'warn'); }
+    } catch (e) {
+      jobStatus(out, 'Error: ' + e.message, 'err');
+      throw e;
+    }
+  }
+  await emitPart(out, `${groupName}_combined_list.txt`, new TextEncoder().encode(report.join('\n')));
+  for (const c of clips) c.job.done = true;
+  jobProgress(out, null);
+  jobStatus(out, `Done: ${n} combined file(s).` + (capped ? ' Some files were closed early because the browser can hold about 1 GB per file; use the Python version for bigger files.' : ''), capped ? 'warn' : 'ok');
+  return n;
+}
+
 // ------------------------------------------------------------------ main buttons
 $('start').onclick = async () => {
   const mode = document.querySelector('input[name=mode]:checked').value;
-  const opts = { mode, maxBytes: Math.round(Number($('size').value) * MB), duration: parseDuration($('duration').value) };
+  const opts = { mode, maxBytes: Math.round(Number($('size').value) * MB), duration: parseDuration($('duration').value),
+    bySize: mode === 'merge-size', noExceed: $('noExceed').checked,
+    target: mode === 'merge-size' ? Number($('mergeSize').value) * MB : parseDuration($('mergeTime').value) };
+  if (mode.startsWith('merge') && !(opts.target > 0)) return setGlobal('Enter a combine target like 6h or 800 MB.', 'status err');
   if (mode === 'size' && !(opts.maxBytes > 0)) return setGlobal('Enter a size in MB.', 'status err');
   if (mode === 'duration' && !(opts.duration > 0)) return setGlobal('Enter a length like 2h, 45m or 01:30:00.', 'status err');
   folderHandle = null;
@@ -428,7 +613,29 @@ $('start').onclick = async () => {
   catch (e) { running = false; refreshButtons(); return setGlobal(e.message, 'status err'); }
 
   let ok = 0, failed = 0;
-  for (const j of jobs.filter(j => !j.done)) {
+  if (mode.startsWith('merge')) {
+    const groups = new Map();
+    for (const j of jobs.filter(j => !j.done && !j.isOutput)) {
+      const key = j.from ? stem(j.from) : 'clips';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(j);
+    }
+    for (const [name, list] of groups) {
+      setGlobal(`Combining clips from ${name}... keep this tab open.`);
+      try { ok += await combineGroup(name, list[0].from ? name : '', list, opts); }
+      catch (e) {
+        failed++;
+        if (/memory|out of bounds|enlarge|allocation|Worker crashed|RangeError/i.test(e.message))
+          setGlobal('The browser ran out of memory. Use a smaller target or the Python version.', 'status err');
+        try { await resetFFmpeg(); } catch (_) {}
+      }
+    }
+    running = false; refreshButtons();
+    return setGlobal(`Finished: ${ok} combined file(s)${failed ? `, ${failed} group(s) failed` : ''}.` +
+      (folderHandle ? ' Files are saved in the folder you chose.' : ' Click a file to download it, or download all as .zip.'),
+      failed ? 'status warn' : 'status ok');
+  }
+  for (const j of jobs.filter(j => !j.done && !j.isOutput)) {
     setGlobal(`Working on ${j.name}... keep this tab open.`);
     j.li.querySelector('.parts').innerHTML = ''; j.parts = [];
     try { await processJob(j, opts); j.done = true; ok++; }
